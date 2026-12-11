@@ -1,0 +1,181 @@
+%% CS 450/550 Term Project Report -- 3D Gaussian Splatting
+%% Based on the ACM acmtog (SIGGRAPH / TOG journal) template.
+\documentclass[acmtog]{acmart}
+
+\AtBeginDocument{%
+  \providecommand\BibTeX{{Bib\TeX}}}
+
+%% Front matter kept in the standard ACM TOG / SIGGRAPH style (copyright
+%% block + "ACM Reference Format" box) so the report looks like a real
+%% paper. The values are the template's own placeholders (XXXXXXX); this
+%% is a class report and was never published.
+\setcopyright{acmlicensed}
+\copyrightyear{2026}
+\acmYear{2026}
+\acmDOI{XXXXXXX.XXXXXXX}
+\acmJournal{TOG}
+\acmVolume{1}
+\acmNumber{1}
+\acmArticle{1}
+\acmMonth{12}
+
+%% SIGGRAPH uses author-year citations.
+\citestyle{acmauthoryear}
+
+\usepackage{booktabs} % nicer tables
+
+\begin{document}
+
+\title{3D Gaussian Splatting for Real-Time Radiance Fields}
+\subtitle{CS 450/550 Introduction to Computer Graphics --- Term Project Report}
+
+\author{Nolan Flores}
+\affiliation{%
+  \institution{Oregon State University}
+  \city{Corvallis}
+  \state{Oregon}
+  \country{USA}}
+
+\author{Marcus Tin}
+\affiliation{%
+  \institution{Oregon State University}
+  \city{Corvallis}
+  \state{Oregon}
+  \country{USA}}
+
+\author{Jakob Jensen}
+\affiliation{%
+  \institution{Oregon State University}
+  \city{Corvallis}
+  \state{Oregon}
+  \country{USA}}
+
+\renewcommand{\shortauthors}{Flores, Tin, and Jensen}
+
+\begin{abstract}
+  This report describes our implementation and study of 3D Gaussian
+  Splatting~\cite{kerbl3Dgaussians} for the CS 450/550 term project.
+  TODO: one paragraph summarizing what we did, what we changed or
+  analyzed, and our key results.
+\end{abstract}
+
+\begin{CCSXML}
+<ccs2012>
+   <concept>
+       <concept_id>10010147.10010371.10010372</concept_id>
+       <concept_desc>Computing methodologies~Rendering</concept_desc>
+       <concept_significance>500</concept_significance>
+   </concept>
+   <concept>
+       <concept_id>10010147.10010178.10010224</concept_id>
+       <concept_desc>Computing methodologies~Computer vision</concept_desc>
+       <concept_significance>300</concept_significance>
+   </concept>
+ </ccs2012>
+\end{CCSXML}
+\ccsdesc[500]{Computing methodologies~Rendering}
+\ccsdesc[300]{Computing methodologies~Computer vision}
+
+\keywords{novel view synthesis, radiance fields, 3D Gaussians, real-time rendering}
+
+%% Optional teaser figure -- uncomment once we have a render.
+% \begin{teaserfigure}
+%   \includegraphics[width=\textwidth]{figures/teaser}
+%   \caption{TODO}
+%   \label{fig:teaser}
+% \end{teaserfigure}
+
+\maketitle
+
+\section{Introduction}
+TODO: problem (novel view synthesis), why it matters, what NeRF-style
+methods struggle with (training time / render speed), what 3DGS
+proposes, and what \emph{we} did in this project.
+
+\section{Related Work}
+TODO: point-based rendering and splatting~\cite{zwicker2001ewa},
+neural radiance fields~\cite{mildenhall2020nerf}, fast NeRF variants
+(e.g., Instant-NGP~\cite{mueller2022instant}), structure-from-motion
+initialization~\cite{schoenberger2016sfm}.
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Scene Representation}
+TODO: anisotropic 3D Gaussians (position, covariance $\Sigma = R S S^\top R^\top$,
+opacity, spherical-harmonics color).
+
+\subsection{Projection and Tile-Based Rasterization}
+TODO: EWA projection $\Sigma' = J W \Sigma W^\top J^\top$,
+$16\times16$ tiles, global depth sort by (tile, depth) key,
+front-to-back $\alpha$-blending.
+
+\subsection{Optimization and Adaptive Density Control}
+TODO: $\mathcal{L} = (1-\lambda)\mathcal{L}_1 + \lambda\mathcal{L}_{\text{D-SSIM}}$,
+clone / split / prune.
+
+\subsection{Porting the Rasterizer to AMD GPUs (HIP)}
+% Notes for writing this section (facts from the port, see rasterizer_hip/):
+% - Original: ~2,000 lines of CUDA (forward.cu, backward.cu, rasterizer_impl.cu)
+%   bound to PyTorch as a C++ extension.
+% - Port target: AMD Radeon RX 9070 XT (RDNA 4, gfx1201), ROCm/HIP on Windows 11.
+% - Mechanical changes: cooperative_groups only used for thread indices ->
+%   plain blockIdx/threadIdx; CUB -> hipCUB (radix sort, prefix sum);
+%   cuda* runtime -> hip*; mixed signed/unsigned min/max made explicit;
+%   double literals in ndc2Pix -> float.
+% - Design change: instead of a PyTorch C++ extension, the kernels are compiled
+%   into a plain shared library with a C ABI (capi.hip) and called with ctypes,
+%   passing device pointers from torch tensors. No dependence on PyTorch's C++ ABI.
+% - No warp-level intrinsics in the original, so wave32 (RDNA) vs. warp-32
+%   (NVIDIA) needed no changes.
+% - simple-knn replaced by a CPU KD-tree (scipy), fused-ssim by the PyTorch SSIM.
+% - Validation: pure-PyTorch reference rasterizer (autograd for gradients);
+%   images match to ~5e-7, gradients to <5e-4 relative.
+% - Found and fixed a bug in the original backward pass: with antialiasing on,
+%   the derivative of the opacity-compensation term was evaluated at the
+%   covariance AFTER the 0.3 px low-pass was added (should be before).
+%   Scale/rotation gradient error vs. reference: 7.5e-3 -> 8e-7.
+TODO
+
+\subsection{Our Modification}
+TODO: whatever we decide to change or extend.
+
+\section{Results}
+TODO: datasets, hardware, PSNR / SSIM / LPIPS, training time, FPS,
+qualitative figures.
+
+\begin{table}[t]
+  \caption{Quantitative results (TODO).}
+  \label{tab:results}
+  \begin{tabular}{lccccc}
+    \toprule
+    Scene & PSNR$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & Train time & FPS \\
+    \midrule
+    TODO & -- & -- & -- & -- & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Challenges Faced}
+TODO: environment / CUDA build issues, GPU memory, understanding the
+rasterizer, etc.
+
+\section{Division of Tasks}
+\begin{itemize}
+  \item \textbf{Nolan Flores:} TODO
+  \item \textbf{Marcus Tin:} TODO
+  \item \textbf{Jakob Jensen:} TODO
+\end{itemize}
+
+\section{Conclusion and Future Work}
+TODO
+
+\begin{acks}
+We thank the authors of 3D Gaussian Splatting for releasing their code,
+which this project builds on.
+\end{acks}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

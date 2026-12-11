@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gs-rasterizer"
+version = "0.1.0"
+description = "HIP port of the 3D Gaussian Splatting differentiable rasterizer, loaded via ctypes"
+requires-python = ">=3.10"
+# torch is deliberately not listed: install the ROCm build from AMD's index first.
+
+[tool.setuptools]
+packages = ["gs_rasterizer"]
+
+[tool.setuptools.package-data]
+gs_rasterizer = ["*.dll", "*.so"]

@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+data/
+output/
+
+# build products of the HIP rasterizer
+rasterizer_hip/gs_rasterizer/*.dll
+rasterizer_hip/gs_rasterizer/*.lib
+rasterizer_hip/gs_rasterizer/*.exp
+rasterizer_hip/gs_rasterizer/*.so
+
+# LaTeX
+report/*.aux
+report/*.log
+report/*.bbl
+report/*.blg
+report/*.fls
+report/*.fdb_latexmk
+report/*.out
+report/*.synctex.gz
+report/build.log
+report/comment.cut

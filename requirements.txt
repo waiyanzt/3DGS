@@ -1,0 +1,8 @@
+# Install the ROCm PyTorch build FIRST (see README / scripts/setup_windows.ps1).
+# These come from PyPI:
+plyfile
+tqdm
+opencv-python
+scipy
+joblib
+pytest
