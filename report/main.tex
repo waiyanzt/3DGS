@@ -7,12 +7,17 @@
 
 %% Front matter kept in the standard ACM TOG / SIGGRAPH style (copyright
 %% block + "ACM Reference Format" box) so the report looks like a real
-%% paper. The values are the template's own placeholders (XXXXXXX); this
+%% paper. Volume/issue/article are the template's placeholders; this
 %% is a class report and was never published.
 \setcopyright{acmlicensed}
 \copyrightyear{2026}
 \acmYear{2026}
-\acmDOI{XXXXXXX.XXXXXXX}
+\acmDOI{} % empty: this report was never published, so no DOI is printed
+% acmart prints "https://doi.org/" in the copyright box even for an empty DOI;
+% print nothing in that case.
+\makeatletter
+\def\@formatdoi#1{\edef\@gs@doi{#1}\ifx\@gs@doi\@empty\else\url{https://doi.org/#1}\fi}
+\makeatother
 \acmJournal{TOG}
 \acmVolume{1}
 \acmNumber{1}
@@ -23,6 +28,7 @@
 \citestyle{acmauthoryear}
 
 \usepackage{booktabs} % nicer tables
+\emergencystretch=1.5em % let lines with long citations break instead of overflowing
 
 \begin{document}
 
@@ -30,6 +36,7 @@
 \subtitle{CS 450/550 Introduction to Computer Graphics --- Term Project Report}
 
 \author{Nolan Flores}
+\email{nolan.t.flores@gmail.com}
 \affiliation{%
   \institution{Oregon State University}
   \city{Corvallis}
@@ -37,6 +44,7 @@
   \country{USA}}
 
 \author{Marcus Tin}
+\email{tinw@oregonstate.edu}
 \affiliation{%
   \institution{Oregon State University}
   \city{Corvallis}
@@ -44,6 +52,7 @@
   \country{USA}}
 
 \author{Jakob Jensen}
+\email{jensjako@oregonstate.edu}
 \affiliation{%
   \institution{Oregon State University}
   \city{Corvallis}
@@ -53,10 +62,22 @@
 \renewcommand{\shortauthors}{Flores, Tin, and Jensen}
 
 \begin{abstract}
-  This report describes our implementation and study of 3D Gaussian
-  Splatting~\cite{kerbl3Dgaussians} for the CS 450/550 term project.
-  TODO: one paragraph summarizing what we did, what we changed or
-  analyzed, and our key results.
+  3D Gaussian Splatting (3DGS)~\cite{kerbl3Dgaussians} represents a scene as
+  millions of anisotropic 3D Gaussians and renders it with a differentiable,
+  tile-based rasterizer. It reaches the image quality of neural radiance fields
+  at real-time frame rates. The reference implementation, however, depends on
+  NVIDIA's CUDA. For this term project we reproduced 3DGS and ported its
+  rasterizer (about 2{,}000 lines of CUDA) to AMD's HIP, so the complete
+  pipeline (training, rendering and evaluation) runs on an AMD Radeon RX 9070 XT
+  under native Windows 11. We validated the port against a pure-PyTorch
+  reference renderer: images agree to within $6\times10^{-7}$ and gradients to
+  within $5\times10^{-4}$ relative error. The validation also exposed a bug in
+  the original backward pass that made scale and rotation gradients slightly
+  wrong whenever anti-aliasing is enabled. We fixed it and reduced the
+  gradient error from $7.5\times10^{-3}$ to $8\times10^{-7}$. On the
+  \emph{Train} scene from Tanks\&Temples, 7{,}000 training iterations take
+  under four minutes, and the trained models render at 68--94 frames
+  per second. Our code is available at \url{https://github.com/waiyanzt/3DGS}.
 \end{abstract}
 
 \begin{CCSXML}
@@ -76,103 +97,497 @@
 \ccsdesc[500]{Computing methodologies~Rendering}
 \ccsdesc[300]{Computing methodologies~Computer vision}
 
-\keywords{novel view synthesis, radiance fields, 3D Gaussians, real-time rendering}
+\keywords{novel view synthesis, radiance fields, 3D Gaussians, real-time rendering, GPU portability, HIP}
 
-%% Optional teaser figure -- uncomment once we have a render.
-% \begin{teaserfigure}
-%   \includegraphics[width=\textwidth]{figures/teaser}
-%   \caption{TODO}
-%   \label{fig:teaser}
-% \end{teaserfigure}
+\begin{teaserfigure}
+  \includegraphics[width=\textwidth]{figures/teaser}
+  \caption{The \emph{Train} scene~\cite{knapitsch2017tanks} after 7{,}000
+  training iterations (742{,}218 Gaussians), rendered at $1280\times712$ by
+  our HIP port of the 3DGS rasterizer on an AMD Radeon RX 9070 XT.}
+  \label{fig:teaser}
+\end{teaserfigure}
 
 \maketitle
 
 \section{Introduction}
-TODO: problem (novel view synthesis), why it matters, what NeRF-style
-methods struggle with (training time / render speed), what 3DGS
-proposes, and what \emph{we} did in this project.
+Novel view synthesis is the task of rendering a scene from new viewpoints
+given only a set of photographs with known camera poses. Neural radiance
+fields (NeRF)~\cite{mildenhall2020nerf} brought a large jump in quality by
+representing the scene as a continuous volumetric function, stored in a
+neural network and rendered by ray marching. Ray marching needs many network
+evaluations per pixel, however. Training takes hours to days, and rendering
+is far from real time. Later work traded the network for explicit grids or
+hash tables~\cite{fridovich2022plenoxels,mueller2022instant}, which made
+training much faster, but real-time rendering of large, unbounded scenes at
+high quality remained hard.
+
+3D Gaussian Splatting~\cite{kerbl3Dgaussians} instead represents the scene
+with millions of explicit, anisotropic 3D Gaussians and renders them by
+\emph{rasterization} rather than ray marching. The Gaussians are projected to
+the screen, sorted by depth, and alpha-blended. Every step is differentiable,
+so the Gaussians' positions, shapes, opacities and colors can be optimized
+directly from the input photographs by gradient descent. The result matches or
+exceeds the quality of the best NeRF variants, trains in minutes, and renders
+at over 100 frames per second.
+
+The speed comes from a carefully engineered GPU rasterizer written in CUDA,
+which ties the method to NVIDIA hardware. In this project we:
+\begin{itemize}
+  \item studied and reproduced the 3DGS pipeline;
+  \item ported the differentiable rasterizer from CUDA to HIP, so it runs on
+        AMD GPUs, and bound it to PyTorch through a plain C interface that
+        avoids PyTorch's C++ extension system;
+  \item built a pure-PyTorch reference rasterizer and used it to validate
+        the port's images and gradients;
+  \item found and fixed a gradient bug in the original anti-aliased backward
+        pass;
+  \item measured training quality and rendering speed on an AMD Radeon
+        RX 9070 XT, and wrote an interactive viewer for trained scenes.
+\end{itemize}
+The complete reimplementation (HIP rasterizer, reference renderer and tests,
+training code, viewer and setup scripts) is available at
+\url{https://github.com/waiyanzt/3DGS}.
 
 \section{Related Work}
-TODO: point-based rendering and splatting~\cite{zwicker2001ewa},
-neural radiance fields~\cite{mildenhall2020nerf}, fast NeRF variants
-(e.g., Instant-NGP~\cite{mueller2022instant}), structure-from-motion
-initialization~\cite{schoenberger2016sfm}.
+\paragraph{Point-based rendering and splatting.}
+Rendering a scene as a set of points goes back decades. Splatting draws each
+point as a small screen-space footprint instead of a single pixel. Zwicker et
+al.~\shortcite{zwicker2001surface,zwicker2001ewa} introduced EWA splatting,
+which projects elliptical Gaussian kernels to the screen through a local
+affine approximation of the projection and combines them with a low-pass
+filter to avoid aliasing. 3DGS uses exactly this projection of 3D Gaussians
+to 2D (Section~\ref{sec:raster}).
+
+\paragraph{Neural radiance fields.}
+NeRF~\cite{mildenhall2020nerf} optimizes a multilayer perceptron that maps a
+3D position and viewing direction to density and color, and renders it with
+volumetric ray marching. Mip-NeRF~360~\cite{barron2022mipnerf360} extended it
+to unbounded scenes and is the main quality baseline in the 3DGS paper.
+Plenoxels~\cite{fridovich2022plenoxels} replaced the network with a sparse
+voxel grid of spherical-harmonic coefficients, and
+Instant-NGP~\cite{mueller2022instant} with a multiresolution hash encoding.
+Both cut training time from hours to minutes but still rely on ray marching.
+
+\paragraph{Structure from motion.}
+3DGS, like most of these methods, needs camera poses for the input
+images. These are computed with COLMAP~\cite{schoenberger2016sfm}, whose sparse
+3D point cloud also serves as the initial set of Gaussians.
+
+\paragraph{Follow-up work.}
+Many papers build on 3DGS. Mip-Splatting~\cite{yu2024mipsplatting} adds 3D
+and 2D filters to remove aliasing when the viewing scale changes. The
+anti-aliasing option in the rasterizer branch we ported is a variant of its 2D
+filter (Section~\ref{sec:aa}).
 
 \section{Method}
 \label{sec:method}
 
 \subsection{Scene Representation}
-TODO: anisotropic 3D Gaussians (position, covariance $\Sigma = R S S^\top R^\top$,
-opacity, spherical-harmonics color).
+The scene is a set of $N$ Gaussians. Gaussian $i$ has a mean
+$\boldsymbol\mu_i\in\mathbb{R}^3$, an opacity $o_i\in[0,1]$, a 3D covariance
+$\Sigma_i$, and view-dependent color given by spherical-harmonic (SH)
+coefficients up to degree~3 (16 coefficients per color channel). Optimizing
+$\Sigma_i$ directly would not keep it positive semi-definite, so it is
+factored into a rotation $R_i$ (stored as a unit quaternion) and a diagonal
+scale $S_i$:
+\begin{equation}
+  \Sigma_i = R_i S_i S_i^\top R_i^\top .
+\end{equation}
+Opacity and scale are stored through a sigmoid and an exponential,
+respectively, so that unconstrained gradient steps keep them valid.
 
 \subsection{Projection and Tile-Based Rasterization}
-TODO: EWA projection $\Sigma' = J W \Sigma W^\top J^\top$,
-$16\times16$ tiles, global depth sort by (tile, depth) key,
-front-to-back $\alpha$-blending.
+\label{sec:raster}
+\paragraph{Projection.}
+For a camera with world-to-view rotation $W$, each Gaussian is projected to
+the image plane with the EWA approximation~\cite{zwicker2001ewa}:
+\begin{equation}
+  \Sigma'_i = J_i W \Sigma_i W^\top J_i^\top ,
+\end{equation}
+where $J_i$ is the Jacobian of the perspective projection evaluated at the
+Gaussian's view-space center. The upper-left $2\times2$ block of $\Sigma'_i$
+is the screen-space covariance. A small low-pass term ($0.3$ pixels) is added
+to its diagonal, and its inverse (the \emph{conic}) is stored for blending.
+The Gaussian's screen-space extent is bounded by a square of half-width
+$3\sqrt{\lambda_{\max}}$, where $\lambda_{\max}$ is the larger eigenvalue.
+Gaussians whose view-space depth is at most $0.2$ are culled.
+
+\paragraph{Binning and sorting.}
+The image is divided into $16\times16$-pixel tiles. Every Gaussian is
+duplicated once for each tile its bounding square overlaps, and each copy is
+given a 64-bit key whose upper 32 bits hold the tile index and whose lower 32
+bits hold the view-space depth. A single GPU radix sort of all keys produces,
+for every tile, a contiguous list of the Gaussians touching it in
+front-to-back order. A prefix sum and a pass over the sorted keys then
+locate the start and end of each tile's list.
+
+\paragraph{Blending.}
+Each tile is processed by one block of $256$ threads, one per pixel. The
+block cooperatively loads batches of Gaussians into shared memory, and each
+thread evaluates
+\begin{equation}
+  \alpha_i = \min\!\left(0.99,\; o_i \exp\!\left(-\tfrac12\,\mathbf d^\top {\Sigma'_i}^{-1} \mathbf d\right)\right),
+\end{equation}
+where $\mathbf d$ is the offset from the Gaussian's projected center to the
+pixel, and accumulates color front to back:
+\begin{equation}
+  C = \sum_i \mathbf c_i\,\alpha_i\,T_i, \qquad T_i = \prod_{j<i} (1-\alpha_j).
+\end{equation}
+Contributions with $\alpha_i<1/255$ are skipped, and a pixel stops once its
+transmittance $T$ would drop below $10^{-4}$. The whole block exits early when
+every pixel in it has stopped.
+
+\paragraph{Backward pass.}
+Gradients are computed by a second, hand-written kernel that traverses each
+tile's list back to front. It reconstructs the transmittance at every step by
+dividing by $(1-\alpha_i)$ instead of storing it. Each pixel adds its
+contribution to a Gaussian's gradients with atomic additions in global memory.
+A final per-Gaussian kernel propagates the gradients through the projection,
+the covariance construction and the SH evaluation.
 
 \subsection{Optimization and Adaptive Density Control}
-TODO: $\mathcal{L} = (1-\lambda)\mathcal{L}_1 + \lambda\mathcal{L}_{\text{D-SSIM}}$,
-clone / split / prune.
+The Gaussians are initialized from the COLMAP point cloud. The initial
+scale of each is set from the mean distance to its three nearest neighbors.
+Training uses Adam~\cite{kingma2015adam}, rendering one randomly chosen
+training view per iteration, with the loss
+\begin{equation}
+  \mathcal L = (1-\lambda)\,\mathcal L_1 + \lambda\,\mathcal L_{\text{D-SSIM}}, \qquad \lambda = 0.2,
+\end{equation}
+where $\mathcal L_{\text{D-SSIM}} = 1-\text{SSIM}$~\cite{wang2004ssim}.
+Every 100 iterations between iterations 500 and 15{,}000, Gaussians with a
+large average screen-space position gradient are densified. Small ones are
+\emph{cloned}, to cover under-reconstructed regions, and large ones are
+\emph{split} into two smaller Gaussians. Nearly transparent Gaussians are
+pruned. Opacities are periodically reset to a small value so that unneeded
+Gaussians can be removed. The SH degree is raised by one every 1{,}000
+iterations, up to degree~3.
 
-\subsection{Porting the Rasterizer to AMD GPUs (HIP)}
-% Notes for writing this section (facts from the port, see rasterizer_hip/):
-% - Original: ~2,000 lines of CUDA (forward.cu, backward.cu, rasterizer_impl.cu)
-%   bound to PyTorch as a C++ extension.
-% - Port target: AMD Radeon RX 9070 XT (RDNA 4, gfx1201), ROCm/HIP on Windows 11.
-% - Mechanical changes: cooperative_groups only used for thread indices ->
-%   plain blockIdx/threadIdx; CUB -> hipCUB (radix sort, prefix sum);
-%   cuda* runtime -> hip*; mixed signed/unsigned min/max made explicit;
-%   double literals in ndc2Pix -> float.
-% - Design change: instead of a PyTorch C++ extension, the kernels are compiled
-%   into a plain shared library with a C ABI (capi.hip) and called with ctypes,
-%   passing device pointers from torch tensors. No dependence on PyTorch's C++ ABI.
-% - No warp-level intrinsics in the original, so wave32 (RDNA) vs. warp-32
-%   (NVIDIA) needed no changes.
-% - simple-knn replaced by a CPU KD-tree (scipy), fused-ssim by the PyTorch SSIM.
-% - Validation: pure-PyTorch reference rasterizer (autograd for gradients);
-%   images match to ~5e-7, gradients to <5e-4 relative.
-% - Found and fixed a bug in the original backward pass: with antialiasing on,
-%   the derivative of the opacity-compensation term was evaluated at the
-%   covariance AFTER the 0.3 px low-pass was added (should be before).
-%   Scale/rotation gradient error vs. reference: 7.5e-3 -> 8e-7.
-TODO
+\subsection{Porting the Rasterizer to AMD GPUs}
+\label{sec:port}
+The reference rasterizer consists of three CUDA source files (preprocessing
+and forward blending, backward pass, and the host-side driver with
+binning and sorting) of roughly 2{,}000 lines in total. It is bound to PyTorch
+as a C++ extension. We ported it to HIP, AMD's CUDA-like GPU programming
+interface, targeting an AMD Radeon RX 9070 XT (RDNA~4, ISA \texttt{gfx1201})
+under Windows~11.
 
-\subsection{Our Modification}
-TODO: whatever we decide to change or extend.
+\paragraph{Kernel changes.}
+Most changes were mechanical. CUDA's \emph{cooperative groups} were used only
+to obtain thread indices, so we replaced them with plain
+\texttt{blockIdx}/\texttt{threadIdx} arithmetic. The CUB radix sort and prefix
+sum became their hipCUB equivalents, and CUDA runtime calls became HIP
+calls. We made several \texttt{min}/\texttt{max} calls on mixed signed and
+unsigned integers explicit, because HIP does not resolve them as CUDA
+does. We changed double-precision literals in the
+NDC-to-pixel conversion to single precision, since double-precision arithmetic
+is slow on consumer GPUs. The original code checks the return codes of
+runtime calls only in debug mode, so we made those checks unconditional.
+Importantly, the original kernels use no warp-level intrinsics (shuffles,
+ballots). RDNA executes 32-wide \emph{wavefronts} rather than NVIDIA's
+32-wide warps, so the block-level algorithm needed no changes.
+
+\paragraph{Binding to PyTorch.}
+Building a PyTorch C++ extension against the ROCm build of PyTorch on
+Windows was undocumented at the time of writing. Instead of a C++ extension,
+we compile the kernels into an ordinary shared library that exposes a small C
+interface (forward, backward, frustum test) and takes raw device pointers.
+On the Python side, a \texttt{torch.autograd.Function} calls this library
+through \texttt{ctypes}, passing \texttt{tensor.data\_ptr()} for every input
+and output. Scratch buffers whose size is only known part-way through the
+forward pass, such as the binning buffer, are requested through a callback
+that allocates a PyTorch tensor. The library therefore never sees a PyTorch
+type and depends only on the HIP runtime, which it shares with PyTorch in the
+same process. The Python API is identical to the original package, so the
+training code needed only a one-line import change.
+
+\paragraph{Other CUDA dependencies.}
+The training code depends on two more CUDA extensions. \texttt{simple-knn}
+computes nearest-neighbor distances once, at initialization; we replaced it
+with a CPU KD-tree from SciPy. \texttt{fused-ssim} is an optional fused SSIM
+kernel; we use the code's existing PyTorch SSIM instead.
+
+\paragraph{Validation.}
+To test the port independently of the original CUDA code, we wrote a
+reference rasterizer in plain PyTorch (about 150 lines). It mirrors every
+step of the forward kernels, including the tile-granular footprint of each
+Gaussian, the $\alpha$ thresholds and the early termination. It
+evaluates every Gaussian at every pixel in depth order, and PyTorch's
+automatic differentiation supplies its gradients. We render random scenes of
+300 Gaussians with both renderers, back-propagate the same random weighting
+of the color and inverse-depth images, and compare the results
+(Table~\ref{tab:validation}).
+
+\subsection{A Gradient Bug in Anti-Aliased Rendering}
+\label{sec:aa}
+With anti-aliasing enabled, the rasterizer follows
+Mip-Splatting~\cite{yu2024mipsplatting}. The $0.3$-pixel low-pass filter
+enlarges each projected Gaussian, so its opacity is scaled by
+\begin{equation}
+  \rho = \sqrt{\det\Sigma'_{2D} \,/\, \det(\Sigma'_{2D} + 0.3\,I)}
+\end{equation}
+to preserve the Gaussian's total contribution. The backward pass needs
+$\partial\rho/\partial\Sigma'_{2D}$. The original code computes it with the
+correct closed form, but evaluates it at the covariance \emph{after} the
+$0.3\,I$ term has already been added, instead of at $\Sigma'_{2D}$ itself.
+Our validation test flagged the result as a 0.75\% relative error in scale
+gradients and 0.41\% in rotation gradients. After the fix both errors drop
+to below $10^{-6}$ (Table~\ref{tab:validation}). The error is small, which
+probably explains why it went unnoticed, but it biases the optimization of
+every Gaussian's shape whenever anti-aliasing is used.
+
+\subsection{An Independent Tile-Based Rasterizer in PyTorch}
+\label{sec:jakob}
+Before we settled on the port, we also re-implemented the rasterizer from
+scratch in PyTorch, to understand its design independently of the CUDA code.
+The implementation takes Gaussian positions, covariances, opacities and RGB
+colors and projects them to the screen with the camera's view and projection
+matrices. It maps each 3D covariance to a 2D screen-space covariance through
+the camera rotation and the projection Jacobian. Each pixel evaluates the
+projected Gaussians through their Mahalanobis distance, scales the result by
+opacity, and composites front to back. Like the original, it clamps $\alpha$,
+skips contributions below a small threshold, and terminates early once a pixel
+is nearly opaque. A second version adds depth sorting and tile-based
+rendering: Gaussians are assigned to the image tiles overlapped by their
+approximate screen-space bounding boxes, and each pixel is evaluated only
+against its tile's Gaussians. Further refinements symmetrize the covariances,
+apply the screen-space low-pass filter, replace explicit matrix inversion with
+a linear solve (\texttt{torch.linalg.solve}), handle empty scenes, and
+restructure the per-pixel accumulation so that PyTorch's automatic
+differentiation still applies. Seven unit tests cover Gaussian evaluation,
+covariance projection, alpha compositing, rasterization, gradient propagation,
+consistency across tile sizes and empty scenes. All seven pass on a CPU-only
+PyTorch installation. We could not reach the GPU cluster we had planned to
+use, so this implementation was never benchmarked against the original
+renderer or integrated into the main pipeline. It remains a separate
+reference on its own development branch. This is what led us to port the
+original CUDA rasterizer to HIP and develop locally on an AMD GPU instead.
 
 \section{Results}
-TODO: datasets, hardware, PSNR / SSIM / LPIPS, training time, FPS,
-qualitative figures.
+\paragraph{Setup.}
+All experiments run on one AMD Radeon RX 9070 XT (16\,GB) with a Ryzen~5
+7600X CPU and 32\,GB of RAM, under Windows~11. We use AMD's ROCm~10.2
+Python packages with PyTorch~2.15 (ROCm build). We evaluate on four of the
+scenes used in the original paper: \emph{Train} and \emph{Truck} from
+Tanks\&Temples~\cite{knapitsch2017tanks}, and \emph{Playroom} and
+\emph{Dr Johnson} from Deep Blending~\cite{hedman2018deep}, as prepared by the
+3DGS authors. As in the paper, every eighth image is held out for testing, and
+we report PSNR, SSIM~\cite{wang2004ssim} and LPIPS~\cite{zhang2018lpips} on
+the held-out images.
+
+\paragraph{Correctness.}
+Table~\ref{tab:validation} compares the HIP rasterizer with the PyTorch
+reference. Forward images agree to within $6\times10^{-7}$, close to
+single-precision rounding. Gradients with respect to SH coefficients,
+opacities, scales and rotations agree to within $10^{-6}$ relative error.
+Gradients with respect to the means agree to within $5\times10^{-4}$. These
+pass through more operations (projection, the Jacobian and the SH viewing
+direction), which accumulate more rounding error.
 
 \begin{table}[t]
-  \caption{Quantitative results (TODO).}
-  \label{tab:results}
-  \begin{tabular}{lccccc}
+  \caption{HIP rasterizer vs.\ pure-PyTorch reference on random scenes of
+  300 Gaussians ($117\times83$ pixels). Image: maximum absolute difference.
+  Gradients: relative $L_2$ error. ``AA'' is anti-aliasing; ``AA, original''
+  is before our fix of Section~\ref{sec:aa}.}
+  \label{tab:validation}
+  \small
+  \begin{tabular}{lcccc}
     \toprule
-    Scene & PSNR$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & Train time & FPS \\
+    & SH deg.\ 3 & SH deg.\ 0 & AA, original & AA, fixed \\
     \midrule
-    TODO & -- & -- & -- & -- & -- \\
+    Image             & $4.8\mathrm{e}{-7}$ & $4.2\mathrm{e}{-7}$ & $6.0\mathrm{e}{-7}$ & $6.0\mathrm{e}{-7}$ \\
+    $\nabla$ means    & $1.5\mathrm{e}{-4}$ & $4.8\mathrm{e}{-4}$ & $7.2\mathrm{e}{-4}$ & $3.6\mathrm{e}{-4}$ \\
+    $\nabla$ SH       & $2.7\mathrm{e}{-7}$ & $2.5\mathrm{e}{-7}$ & $1.8\mathrm{e}{-7}$ & $1.8\mathrm{e}{-7}$ \\
+    $\nabla$ opacity  & $2.7\mathrm{e}{-7}$ & $2.7\mathrm{e}{-7}$ & $3.4\mathrm{e}{-7}$ & $3.7\mathrm{e}{-7}$ \\
+    $\nabla$ scale    & $2.7\mathrm{e}{-7}$ & $4.4\mathrm{e}{-7}$ & $\mathbf{7.5\mathrm{e}{-3}}$ & $8.4\mathrm{e}{-7}$ \\
+    $\nabla$ rotation & $2.1\mathrm{e}{-7}$ & $3.2\mathrm{e}{-7}$ & $\mathbf{4.1\mathrm{e}{-3}}$ & $6.9\mathrm{e}{-7}$ \\
     \bottomrule
   \end{tabular}
 \end{table}
 
+\paragraph{Rendering speed.}
+Table~\ref{tab:speed} reports rasterizer timings on synthetic scenes at
+$1600\times1040$, the resolution used for Tanks\&Temples training. Forward
+rendering reaches 130--290 frames per second for 0.1--1 million Gaussians.
+A combined forward and backward pass takes 4--5 times as long as the forward
+pass alone. In the interactive viewer, the trained \emph{Train} model
+(742{,}218 Gaussians) renders at $1280\times712$ in about 12\,ms per frame,
+including SH evaluation and the copy of the image to the CPU.
+
+\begin{table}[t]
+  \caption{Rasterizer timings on the RX 9070 XT ($1600\times1040$, SH degree 3,
+  random Gaussians in front of the camera).}
+  \label{tab:speed}
+  \small
+  \begin{tabular}{rrrrr}
+    \toprule
+    Gaussians & Visible & Forward (ms) & Forward FPS & Fwd+bwd (ms) \\
+    \midrule
+    100{,}000   &  85{,}660 & 3.44 & 290 & 18.4 \\
+    500{,}000   & 427{,}926 & 4.97 & 201 & 24.9 \\
+    1{,}000{,}000 & 856{,}046 & 7.72 & 130 & 30.1 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Reconstruction quality.}
+Table~\ref{tab:results} reports results on three of the four scenes after 7{,}000
+iterations, the shorter of the two training lengths in the original paper,
+next to the paper's own 7K numbers. The \emph{Dr Johnson} run did not finish before the report deadline, so only the paper's numbers are listed for it. Our port reaches the paper's quality on
+every completed scene, and is slightly better on all of them. We do not attribute this
+to the port: its output matches the original math to within $10^{-6}$.
+Instead, we run the authors' October 2024 code release, for which the
+authors themselves report higher scores than in the paper (for example,
+Tanks\&Temples PSNR 23.79 instead of 23.14 at 30K iterations). Single training
+runs also vary by a few tenths of a decibel. On \emph{Train}, 7{,}000 iterations
+take 3\,min\,45\,s (about 31 iterations per second).
+Figure~\ref{fig:scenes} shows a view of each scene in our viewer, and
+Figure~\ref{fig:qualitative} shows a well-reconstructed and a poorly reconstructed
+test view of \emph{Train}. The worst test views are close-ups of the train's
+undercarriage, which few training images see from nearby. There the model
+produces blurry, smeared geometry and shifted colors.
+
+\begin{table*}[t]
+  \caption{Novel-view quality after 7{,}000 iterations on the held-out test images (every eighth image),
+  compared with the ``Ours-7k'' results of the original paper (its Appendix~D, Tables~7--9).
+  T\&T: Tanks\&Temples; DB: Deep Blending. FPS is measured over the scene's cameras at the
+  training resolution and includes SH evaluation and Python overhead.}
+  \label{tab:results}
+  \small
+  \begin{tabular}{llccccccrr}
+    \toprule
+    & & \multicolumn{3}{c}{Ours (HIP, RX 9070 XT)} & \multicolumn{3}{c}{Kerbl et al.~\shortcite{kerbl3Dgaussians}} & & \\
+    \cmidrule(lr){3-5}\cmidrule(lr){6-8}
+    Scene & Data & PSNR$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & PSNR$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & Gaussians & FPS \\
+    \midrule
+    Train & T\&T & 19.75 & 0.722 & 0.316 & 18.89 & 0.694 & 0.350 & 0.74M & 68 \\
+    Truck & T\&T & 23.97 & 0.853 & 0.195 & 23.51 & 0.840 & 0.209 & 1.70M & 75 \\
+    Playroom & DB & 29.53 & 0.900 & 0.282 & 29.25 & 0.896 & 0.291 & 1.46M & 94 \\
+    Dr Johnson & DB & -- & -- & -- & 26.31 & 0.853 & 0.343 & -- & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.328\textwidth]{figures/train_view}\hfill
+  \includegraphics[width=0.328\textwidth]{figures/truck_view}\hfill
+  \includegraphics[width=0.328\textwidth]{figures/playroom_view}
+  \caption{Benchmark scenes after 7{,}000 iterations, rendered by our HIP rasterizer in the
+  interactive viewer from a training camera. Left to right: \emph{Train}, \emph{Truck}, \emph{Playroom}.}
+  \label{fig:scenes}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.49\linewidth]{figures/good_renders}\hfill
+  \includegraphics[width=0.49\linewidth]{figures/good_gt}\\[2pt]
+  \includegraphics[width=0.49\linewidth]{figures/bad_renders}\hfill
+  \includegraphics[width=0.49\linewidth]{figures/bad_gt}
+  \caption{Test views of \emph{Train} after 7K iterations (left) and the
+  held-out photographs (right). Top: a typical view (PSNR 24.3). Bottom: the
+  worst view (PSNR 12.6), a close-up seen by few training images.}
+  \label{fig:qualitative}
+\end{figure}
+
 \section{Challenges Faced}
-TODO: environment / CUDA build issues, GPU memory, understanding the
-rasterizer, etc.
+\paragraph{No NVIDIA hardware.}
+The reference implementation requires CUDA. We had planned to develop on a
+GPU cluster, but difficulties accessing it left our own rasterizer
+(Section~\ref{sec:jakob}) tested only on the CPU. The one GPU we could use
+locally is an AMD card. Reproducing the paper therefore meant porting the
+original rasterizer to HIP, which became the core of the project.
+
+\paragraph{Immature Windows tooling for ROCm.}
+AMD's ROCm stack for Windows is distributed as Python packages. They
+include a compiler and the hipCUB headers, but there was no documented way
+to build PyTorch C++ extensions against them. Instead of debugging
+undocumented build paths, we changed the binding strategy to a plain C
+library loaded with \texttt{ctypes} (Section~\ref{sec:port}). Windows also
+caused smaller problems. PowerShell's default execution policy blocked our
+build script. A PowerShell quirk passed the single compiler flag
+\texttt{-O3} to the compiler one character at a time.
+
+\paragraph{Picking the right GPU}
+The CPU's integrated Radeon graphics is enumerated as device~0, ahead of the
+discrete RX 9070 XT. The training code always uses device~0, so it would
+silently have run on the integrated GPU. We hide it with the
+\texttt{HIP\_VISIBLE\_DEVICES} environment variable.
+
+\paragraph{Validating gradients.}
+Without a CUDA machine to compare against, we needed an independent
+ground truth, which led to the PyTorch reference rasterizer. Matching it
+exactly took care: the reference must use the same tile-granular footprints,
+thresholds and integer truncation as the kernels. It must also keep opacities
+below the $0.99$ clamp, because the hand-written backward pass ignores that
+clamp when computing gradients. The same test revealed the anti-aliasing
+gradient bug.
 
 \section{Division of Tasks}
+The training pipeline (data loading, optimization and density control) is the
+original authors' code~\cite{kerbl3Dgaussians}; our work concentrated on the
+rasterizer, its validation and the tooling around it.
 \begin{itemize}
-  \item \textbf{Nolan Flores:} TODO
-  \item \textbf{Marcus Tin:} TODO
-  \item \textbf{Jakob Jensen:} TODO
+  \item \textbf{Jakob Jensen} wrote the independent tile-based rasterizer in
+        PyTorch (Section~\ref{sec:jakob}). It covers projection, EWA
+        covariance transformation, depth sorting, tile binning and
+        front-to-back compositing with automatic differentiation, and comes
+        with seven unit tests. Because the cluster could not be accessed, it
+        stayed a CPU-tested reference on its own branch, and the team decided
+        to port the complete original rasterizer to HIP so it could be run and
+        iterated on locally.
+  \item \textbf{Marcus Tin} wrote the HIP tile rasterizer and integrated it with
+        the original training pipeline. This included replacing the PyTorch
+        C++ extension, whose build against ROCm PyTorch on Windows was
+        undocumented, with the C-interface library loaded through
+        \texttt{ctypes}. He fixed the bugs found while porting and while
+        building the interactive viewer, and is testing the project on new
+        scenes captured from the internet (in progress).
+  \item \textbf{Nolan Flores} contributed to this report and wrote part of the
+        scripting and testing code.
 \end{itemize}
 
 \section{Conclusion and Future Work}
-TODO
+We reproduced 3D Gaussian Splatting on AMD hardware. The training pipeline is
+the original authors' code, and the differentiable rasterizer is a
+line-for-line HIP port of their CUDA implementation. With a plain C interface
+instead of a PyTorch C++ extension, the port needs no PyTorch-specific build
+step, and a pure-PyTorch reference renderer verifies it to near machine
+precision. The same verification uncovered and fixed a gradient bug in the
+original anti-aliased backward pass. The source code, setup instructions and
+scripts to reproduce our results are at \url{https://github.com/waiyanzt/3DGS}.
+
+\paragraph{A reusable 3DGS pipeline.}
+Our main goal for future work is to make this pipeline easy for other projects
+and research groups to build on. The original code is organized as research
+scripts: rendering, densification and training are interleaved in one loop,
+configuration lives in command-line flags, and the rasterizer is tied to one
+GPU vendor. We intend to rewrite large parts of it as a library:
+\begin{itemize}
+  \item a stand-alone, pip-installable rasterizer package with a small, stable
+        interface, built from one HIP source for both AMD and NVIDIA GPUs
+        (HIP also compiles for CUDA devices);
+  \item a modular training loop in which the loss, the densification strategy
+        and the dataset loader are interchangeable components rather than
+        hard-coded steps, so a group can replace one stage without forking the
+        whole code base;
+  \item the PyTorch reference rasterizer kept as an automated test, so every
+        change to the GPU kernels is checked against it;
+  \item support for Linux and for AMD's data-center GPUs, which use 64-wide
+        wavefronts.
+\end{itemize}
+
+\paragraph{Performance.}
+The backward pass costs 4--5 times as much as the forward pass, largely
+because up to 256 threads add atomically into the same Gaussian's gradients.
+Summing within each wavefront before the atomic addition would reduce the
+number of atomics by up to $32\times$. The $3\sigma$ bounding \emph{square}
+assigns elongated Gaussians to many tiles they barely touch, and a tighter
+test would shorten the sort and the per-tile lists. Porting the fused SSIM
+kernel would also speed up training.
 
 \begin{acks}
-We thank the authors of 3D Gaussian Splatting for releasing their code,
-which this project builds on.
+We thank the authors of 3D Gaussian Splatting for releasing their code and
+processed datasets, on which this project builds.
 \end{acks}
 
 \bibliographystyle{ACM-Reference-Format}

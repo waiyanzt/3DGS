@@ -138,6 +138,35 @@ def test_empty_scene():
     assert img.shape == (3, 32, 32) and torch.count_nonzero(img) == 0 and radii.numel() == 0
 
 
+def test_nan_gaussian_reserves_no_tiles():
+    """Regression test for the binning bug fixed in forward.hip (preprocessCUDA).
+
+    A Gaussian with a NaN covariance but a finite position used to reserve sort
+    slots that duplicateWithKeys never filled, so uninitialized keys were sorted
+    and identifyTileRanges could write out of bounds. It must now count exactly
+    like a culled Gaussian.
+    """
+    H, W = 83, 117
+    cam = make_camera(H, W)
+    bg = torch.zeros(3, device=DEV)
+
+    def num_rendered(modify):
+        means, shs, opac, scales, rots = [p.detach() for p in make_scene(300, 3)]
+        modify(means, scales)
+        rs = GaussianRasterizationSettings(H, W, cam["tanfovx"], cam["tanfovy"], bg, 1.0, cam["viewmatrix"],
+                                           cam["projmatrix"], 3, cam["campos"], False, True, False)
+        means.requires_grad_(True)
+        img, radii, _ = GaussianRasterizer(rs)(means3D=means, means2D=torch.zeros_like(means), opacities=opac,
+                                               shs=shs, scales=scales, rotations=rots)
+        assert not torch.isnan(img).any()
+        return img.grad_fn.num_rendered, int(radii[5])
+
+    culled = num_rendered(lambda m, s: m[5].copy_(torch.tensor([0.0, 0.0, -50.0])))
+    nan_scale = num_rendered(lambda m, s: s.__setitem__((5, 0), float("nan")))
+    inf_scale = num_rendered(lambda m, s: s.__setitem__((5, 0), float("inf")))
+    assert nan_scale == culled and inf_scale == culled, (culled, nan_scale, inf_scale)
+
+
 if __name__ == "__main__":
     print("device:", torch.cuda.get_device_name(0), "| torch", torch.__version__, "| hip", torch.version.hip)
     ok = True
@@ -153,4 +182,6 @@ if __name__ == "__main__":
                                                 for k, v in res.items()))
     test_empty_scene()
     print("[PASS] empty scene")
+    test_nan_gaussian_reserves_no_tiles()
+    print("[PASS] NaN/Inf Gaussian reserves no tiles")
     sys.exit(0 if ok else 1)

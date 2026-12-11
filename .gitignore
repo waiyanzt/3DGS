@@ -22,3 +22,4 @@ report/*.out
 report/*.synctex.gz
 report/build.log
 report/comment.cut
+dist/

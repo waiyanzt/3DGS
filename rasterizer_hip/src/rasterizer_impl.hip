@@ -106,27 +106,32 @@ __global__ void duplicateWithKeys(
 // Check keys to see if it is at the start/end of one tile's range in 
 // the full sorted list. If yes, write start/end of this tile. 
 // Run once per instanced (duplicated) Gaussian ID.
-__global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* ranges)
+__global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* ranges, uint32_t num_tiles)
 {
 	auto idx = global_thread_idx();
 	if (idx >= L)
 		return;
 
 	// Read tile ID from key. Update start/end of tile range if at limit.
+	// Bounds checks added in the port: a key with an invalid tile ID (which the
+	// original could produce, see preprocessCUDA) must never write outside `ranges`.
 	uint64_t key = point_list_keys[idx];
 	uint32_t currtile = key >> 32;
+	const bool curr_ok = currtile < num_tiles;
 	if (idx == 0)
-		ranges[currtile].x = 0;
+	{
+		if (curr_ok) ranges[currtile].x = 0;
+	}
 	else
 	{
 		uint32_t prevtile = point_list_keys[idx - 1] >> 32;
 		if (currtile != prevtile)
 		{
-			ranges[prevtile].y = idx;
-			ranges[currtile].x = idx;
+			if (prevtile < num_tiles) ranges[prevtile].y = idx;
+			if (curr_ok) ranges[currtile].x = idx;
 		}
 	}
-	if (idx == L - 1)
+	if (idx == L - 1 && curr_ok)
 		ranges[currtile].y = L;
 }
 
@@ -310,7 +315,8 @@ int CudaRasterizer::Rasterizer::forward(
 		identifyTileRanges <<<(num_rendered + 255) / 256, 256>>>(
 			num_rendered,
 			binningState.point_list_keys,
-			imgState.ranges);
+			imgState.ranges,
+			tile_grid.x * tile_grid.y);
 	CHECK_HIP(, debug)
 
 	// Let each tile blend its range of Gaussians independently in parallel

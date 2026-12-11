@@ -21,8 +21,12 @@ rasterizer `diff-gaussian-rasterization` commit `9c5c202` (dr_aa branch).
 | `rasterizer_hip/tests/test_rasterizer.py` | Compares HIP images and gradients against the reference |
 | `rasterizer_hip/tests/bench_rasterizer.py` | Forward/backward timing |
 | `train.py`, `render.py`, `metrics.py`, `scene/`, `utils/`, ... | Upstream training code, lightly patched (see below) |
-| `report/` | The ACM TOG-format report (`main.tex`) |
-| `scripts/` | Windows setup and quick-training scripts |
+| `viewer.py` | Interactive viewer for trained scenes (renders through the same rasterizer) |
+| `scripts/` | Windows setup, quick training, multi-scene benchmark, snapshot rendering |
+| `original_cuda_rasterizer/` | The authors' original CUDA rasterizer (`diff-gaussian-rasterization`, commit `9c5c202`), unmodified, for NVIDIA GPUs and for comparison |
+| `finalproj-report.pdf` | The project report (ACM TOG format); LaTeX source is in the GitHub repo under `report/` |
+
+Code: <https://github.com/waiyanzt/3DGS>
 
 ## Setup (Windows 11, RX 9000 series)
 
@@ -55,6 +59,23 @@ $env:HIP_VISIBLE_DEVICES = "1"
 
 The scripts in `scripts\` already do this.
 
+## Running on an NVIDIA GPU (original CUDA rasterizer)
+
+The training code can also use the authors' original CUDA rasterizer, included
+unmodified in `original_cuda_rasterizer/`. With a CUDA build of PyTorch and the
+CUDA toolkit installed:
+
+```bash
+pip install -r requirements.txt
+pip install ./original_cuda_rasterizer
+export GS_RASTERIZER=cuda          # PowerShell: $env:GS_RASTERIZER = "cuda"
+python train.py -s data/tandt/train -m output/train_cuda --eval --iterations 7000
+```
+
+`GS_RASTERIZER=cuda` makes `gaussian_renderer` import `diff_gaussian_rasterization`
+instead of our `gs_rasterizer`; everything else is identical. (We developed on AMD
+only, so this path is untested by us; it is the authors' standard setup.)
+
 ## Test the port
 
 ```powershell
@@ -78,6 +99,46 @@ pwsh -ExecutionPolicy Bypass -File scripts\train_quick.ps1 -Scene data\tandt\tra
 
 All the upstream `train.py` options still work; see the upstream README.
 
+Benchmark the four sample scenes (train, truck, playroom, drjohnson). Each scene is
+trained, rendered, scored (PSNR/SSIM/LPIPS on the held-out views) and timed; results go
+to `output\benchmarks\results.md`. 7K iterations take about 30-40 minutes for all four;
+the paper's full 30K schedule (scored at 7K and 30K) takes a few hours:
+
+```powershell
+python scripts\benchmark_scenes.py --iterations 7000
+python scripts\benchmark_scenes.py                    # 30K
+```
+
+## Look at the included trained scenes (no training needed)
+
+`finalproj-scenes.zip` contains our trained models (7K iterations) of the train and truck
+(Tanks&Temples) and playroom (Deep Blending) scenes. Unzip it **inside this folder**, so you
+get `output\benchmarks\train_7k\`, `output\benchmarks\truck_7k\` and so on, then:
+
+```powershell
+$env:HIP_VISIBLE_DEVICES = "1"     # AMD machine with an iGPU (see above)
+# $env:GS_RASTERIZER = "cuda"     # NVIDIA machine with the original rasterizer installed
+.venv\Scripts\python viewer.py -m output\benchmarks\truck_7k
+.venv\Scripts\python viewer.py -m output\benchmarks\playroom_7k
+.venv\Scripts\python viewer.py -m output\benchmarks\train_7k
+```
+
+Each model folder holds `point_cloud/iteration_7000/point_cloud.ply` (the Gaussians) and
+`cameras.json` (the training camera poses the viewer starts from).
+
+**Without a supported GPU setup:** the `.ply` files are standard 3DGS files, so you can drag one
+into a browser-based splat viewer such as SuperSplat (<https://superspl.at/editor>). It runs on
+any GPU through WebGL. Expect a few hundred MB per scene.
+
+## Look at a scene you trained
+
+```powershell
+python viewer.py -m output\train_7k
+```
+
+WASD to move, drag to look, N/P to jump between training cameras, 1/2/3 for color/depth/centers,
+H for the full key list. The viewer only renders when something changes, so the GPU idles otherwise.
+
 ## What changed relative to the original
 
 **Rasterizer (CUDA to HIP)**
@@ -100,8 +161,16 @@ at the covariance *after* the 0.3 px low-pass had already been added. The
 scale/rotation gradients were slightly wrong as a result (0.75% relative error
 vs. autograd on the reference; 8e-7 after the fix). See `backward.hip`, `computeCov2DCUDA`.
 
+**Bug fix in the original binning step.** A Gaussian whose covariance became NaN/Inf
+(with a finite position) still reserved sort slots in `preprocessCUDA`, but
+`duplicateWithKeys` skipped it because its radius was stored as 0. Those slots
+kept stale data, the radix sort treated them as real keys, and
+`identifyTileRanges` could write outside the tile table. Non-finite Gaussians
+are now dropped before they reserve anything, and `identifyTileRanges`
+bounds-checks tile IDs. Regression test: `test_nan_gaussian_reserves_no_tiles`.
+
 **Training code**
-- `gaussian_renderer` imports `gs_rasterizer` instead of `diff_gaussian_rasterization`.
+- `gaussian_renderer` imports `gs_rasterizer` (or the original `diff_gaussian_rasterization` with `GS_RASTERIZER=cuda`).
 - `simple-knn` (CUDA, used once at initialization) is replaced by a SciPy KD-tree (`utils/knn.py`).
 - `fused-ssim` (CUDA) is not built; the code's existing PyTorch SSIM fallback is used.
 - The `SparseGaussianAdam` optimizer (from the upstream `3dgs_accel` branch) is not ported.
@@ -111,6 +180,18 @@ vs. autograd on the reference; 8e-7 after the fix). See `backward.hip`, `compute
 - With zero Gaussians the output image is all zeros, not the background color (same as the original).
 - In the CUDA and HIP backward passes, gradients do not account for the 0.99 alpha clamp. The tests keep opacities below it.
 - The SIBR real-time viewer from upstream is not included.
+
+## Troubleshooting
+
+- **Training runs on the wrong GPU / is very slow from the start:** set `HIP_VISIBLE_DEVICES` (see above).
+- **Training slows down a lot partway through:** the GPU is probably out of memory. On Windows the
+  driver then moves memory to system RAM instead of failing. Close other GPU-heavy programs
+  (browsers, Discord, Steam, games). If the Desktop Window Manager (`dwm`) shows several GB in Task
+  Manager > Details > "Dedicated GPU memory", a reboot clears it.
+- **Occasional `unspecified launch failure` during long runs:** we saw this intermittently on ROCm
+  for Windows, in PyTorch kernels as well as ours, most often when GPU memory was nearly full.
+  `scripts\benchmark_scenes.py` saves a checkpoint every 2,500 iterations and resumes automatically;
+  for manual runs use `--checkpoint_iterations` and `--start_checkpoint`.
 
 ## License
 

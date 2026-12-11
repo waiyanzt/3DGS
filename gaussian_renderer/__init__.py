@@ -11,7 +11,13 @@
 
 import torch
 import math
-from gs_rasterizer import GaussianRasterizationSettings, GaussianRasterizer  # HIP port (rasterizer_hip/)
+import os
+if os.environ.get("GS_RASTERIZER", "hip").lower() == "cuda":
+    # Original CUDA rasterizer by Kerbl et al. (NVIDIA GPUs): pip install ./original_cuda_rasterizer
+    from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+else:
+    # Our HIP port (AMD GPUs): rasterizer_hip/
+    from gs_rasterizer import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
