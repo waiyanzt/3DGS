@@ -1,43 +1,39 @@
-#2D Gaussian Evaluation
+
+# 2D Gaussian Evaluation
 
 import torch
 
 
 def evaluate_gaussian(pixel_positions, mean_2d, covariance_2d):
     """
-    Calculate the Gaussian contribution at each pixel position.
+    Calculate the Gaussian contribution at each pixel.
 
     Args:
         pixel_positions: (P, 2) Pixel coordinates.
         mean_2d:         (2,) Projected Gaussian center.
-        covariance_2d:   (2, 2) Projected covariance matrix.
+        covariance_2d:   (2, 2) Projected covariance.
 
     Returns:
-        weights: (P,) Gaussian contribution for each pixel.
+        weights: (P,) Gaussian weights.
     """
 
-    # Calculate the difference between each pixel and the Gaussian center.
+    # Calculate the difference between each pixel and the center.
     differences = pixel_positions - mean_2d
 
-    # Add a small value to the diagonal to improve numerical stability.
-    # This helps prevent problems when inverting the covariance matrix.
-    covariance_2d = covariance_2d + (
-        torch.eye(2, device=covariance_2d.device,
-                  dtype=covariance_2d.dtype) * 1e-6
-    )
+    # Solve covariance * x = difference instead of explicitly
+    # calculating the inverse covariance matrix.
+    solved = torch.linalg.solve(
+        covariance_2d,
+        differences.T
+    ).T
 
-    # Calculate the inverse covariance matrix.
-    inverse_covariance = torch.linalg.inv(covariance_2d)
+    # Calculate squared Mahalanobis distance.
+    distances = torch.sum(differences * solved, dim=-1)
 
-    # Calculate the squared Mahalanobis distance for each pixel.
-    # This accounts for the Gaussian's size and orientation.
-    distances = torch.sum(
-        (differences @ inverse_covariance) * differences,
-        dim=-1
-    )
+    # A Gaussian should not have a negative squared distance.
+    distances = torch.clamp(distances, min=0.0)
 
-    # Apply the 2D Gaussian equation.
-    # Pixels closer to the center receive higher contributions.
+    # Evaluate the 2D Gaussian.
     weights = torch.exp(-0.5 * distances)
 
     return weights

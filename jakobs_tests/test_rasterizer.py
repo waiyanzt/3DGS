@@ -107,3 +107,59 @@ def test_rasterizer_gradients():
     assert torch.all(torch.isfinite(opacities.grad))
 
     print("Gradient test passed!")
+
+def test_tile_sizes_produce_same_image():
+    # Create a simple scene with two Gaussians.
+    means = torch.tensor([
+        [0.0, 0.0, 3.0],
+        [0.5, 0.5, 4.0]
+    ])
+
+    covariances = torch.eye(3).unsqueeze(0).repeat(2, 1, 1) * 0.1
+
+    colors = torch.tensor([
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0]
+    ])
+
+    opacities = torch.tensor([0.8, 0.7])
+
+    view_matrix = torch.eye(4)
+
+    # Camera settings.
+    fx = 50.0
+    fy = 50.0
+    cx = 32.0
+    cy = 32.0
+
+    # Render using two different tile sizes.
+    image_16 = render(
+        means, covariances, colors, opacities,
+        view_matrix, fx, fy, cx, cy,
+        64, 64, tile_size=16
+    )
+
+    image_32 = render(
+        means, covariances, colors, opacities,
+        view_matrix, fx, fy, cx, cy,
+        64, 64, tile_size=32
+    )
+
+    # Both tile sizes should produce the same image.
+    assert torch.allclose(image_16, image_32, atol=1e-5)
+    
+def test_empty_scene():
+    means = torch.empty((0, 3))
+    covariances = torch.empty((0, 3, 3))
+    colors = torch.empty((0, 3))
+    opacities = torch.empty((0,))
+    view_matrix = torch.eye(4)
+
+    image = render(
+        means, covariances, colors, opacities,
+        view_matrix, 50.0, 50.0, 32.0, 32.0,
+        64, 64
+    )
+
+    assert image.shape == (64, 64, 3)
+    assert torch.all(image == 0)

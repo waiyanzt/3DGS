@@ -1,4 +1,5 @@
-#3D-to-2D Projection and Covariance
+
+# 3D-to-2D Projection and Covariance
 
 import torch
 
@@ -13,54 +14,45 @@ def project_gaussians(
     cy
 ):
     """
-    Project 3D Gaussians into 2D camera/image space.
+    Project 3D Gaussians from world space into image space.
 
     Args:
-        means:         (N, 3) Gaussian 3D positions.
-        covariances:   (N, 3, 3) Gaussian covariance matrices.
-        view_matrix:   (4, 4) Camera view transformation matrix.
-        fx, fy:        Camera focal lengths.
-        cx, cy:        Camera principal point coordinates.
+        means:        (N, 3) Gaussian positions.
+        covariances:  (N, 3, 3) Gaussian covariance matrices.
+        view_matrix:  (4, 4) World-to-camera transformation.
+        fx, fy:       Camera focal lengths.
+        cx, cy:       Camera principal point.
 
     Returns:
-        means_2d:       (N, 2) Projected Gaussian centers.
-        covariances_2d: (N, 2, 2) Projected covariance matrices.
-        depths:         (N,) Distance/depth from the camera.
+        means_2d:       (N, 2) Projected centers.
+        covariances_2d: (N, 2, 2) Projected covariances.
+        depths:         (N,) Camera-space depths.
         visible:        (N,) Boolean visibility mask.
     """
 
-    # Convert 3D positions into homogeneous coordinates.
-    # This allows us to apply the 4x4 camera transformation matrix.
+    # Convert positions into homogeneous coordinates.
     means_h = torch.cat(
         [means, torch.ones_like(means[:, :1])],
         dim=1
     )
 
-    # Transform Gaussian positions from world space into camera space.
-    # Each row represents one Gaussian's camera-space position.
+    # Transform positions from world space to camera space.
     camera_means = (view_matrix @ means_h.T).T[:, :3]
 
-    # Extract the x, y, and z coordinates in camera space.
     x = camera_means[:, 0]
     y = camera_means[:, 1]
     z = camera_means[:, 2]
 
-    # Prevent division by zero when projecting points.
-    # This does not replace proper camera-space visibility checks.
-    safe_z = z.clamp(min=1e-6)
+    # Avoid dividing by zero or negative depths.
+    safe_z = torch.where(z > 1e-6, z, torch.ones_like(z))
 
-    # Apply perspective projection to convert 3D positions into pixels.
-    # fx and fy control the focal lengths.
-    # cx and cy represent the center/principal point of the image.
+    # Perspective projection.
     u = fx * x / safe_z + cx
     v = fy * y / safe_z + cy
 
-    # Combine the projected x and y coordinates.
     means_2d = torch.stack([u, v], dim=-1)
 
-    # Construct the Jacobian of the perspective projection.
-    # The Jacobian describes how small changes in 3D position
-    # affect the projected 2D pixel position.
+    # Jacobian of the perspective projection.
     zeros = torch.zeros_like(z)
 
     J = torch.stack([
@@ -72,31 +64,42 @@ def project_gaussians(
         -fy * y / safe_z**2
     ], dim=-1).reshape(-1, 2, 3)
 
-    # Extract the rotation portion of the camera view matrix.
-    # Translation affects Gaussian positions, but not their covariance.
+    # Rotate covariance matrices into camera coordinates.
     R = view_matrix[:3, :3]
 
-    # Transform the 3D covariance matrices into camera coordinates.
-    # This accounts for the camera's orientation relative to the scene.
     covariance_camera = (
         R.unsqueeze(0)
         @ covariances
         @ R.T.unsqueeze(0)
     )
 
-    # Project the 3D covariance matrices into 2D screen space.
-    # This determines the size, shape, and orientation of each splat.
-    #
-    # Sigma_2D = J * Sigma_camera * J^T
+    # Project the covariance matrices into 2D.
     covariance_2d = (
         J @ covariance_camera @ J.transpose(-1, -2)
     )
 
-    # Store camera-space depth for later front-to-back sorting.
+    # Symmetrize to reduce small numerical asymmetries.
+    covariance_2d = (
+        covariance_2d + covariance_2d.transpose(-1, -2)
+    ) * 0.5
+
+    # Add the 3DGS low-pass filter.
+    # This prevents projected Gaussians from becoming too small.
+    identity_2d = torch.eye(
+        2,
+        device=means.device,
+        dtype=means.dtype
+    )
+
+    covariance_2d = covariance_2d + 0.3 * identity_2d
+
     depths = z
 
-    # Mark points in front of the camera as visible.
-    # Additional image-bound and frustum culling will be needed later.
-    visible = z > 1e-6
+    # Only keep Gaussians in front of the camera with finite values.
+    visible = (
+        (z > 1e-6)
+        & torch.isfinite(means_2d).all(dim=-1)
+        & torch.isfinite(covariance_2d).all(dim=(-1, -2))
+    )
 
     return means_2d, covariance_2d, depths, visible
